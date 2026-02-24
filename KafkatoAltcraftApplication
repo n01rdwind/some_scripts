@@ -1,0 +1,199 @@
+package ru.aeroflot.aflt.kafka_to_altcraft
+
+import ru.aeroflot.aflt.Common.Schemas
+import com.typesafe.scalalogging.LazyLogging
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.functions._
+import org.apache.spark.sql.streaming.{OutputMode, Trigger}
+import org.apache.spark.sql.types._
+import org.apache.spark.sql.{DataFrame, Row}
+import scalaj.http.{Http, HttpResponse}
+import play.api.libs.json._
+
+object KafkatoAltcraftApplication extends LazyLogging {
+
+  private val ALTCRRAFT_API_URL = "https://mailsender...ru/api/v1.1/profiles/import_batch"
+
+  def main(args: Array[String]): Unit = {
+    logger.info("Starting Kafka to Altcraft Application")
+
+    val config = KafkatoAltcraftConfig.parseConfig(args)
+
+    logger.info(s"""
+                   |Configuration:
+                   |  App Name: ${config.appName}
+                   |  Kafka: ${config.bootstrapServers}
+                   |  Topics: ${config.topics}
+                   |  Checkpoint: ${config.checkpointLocation}
+                   |  Backup: ${config.backupPath}
+                   |  Altcraft DB ID: ${config.altcraftDbId}
+                   |  Altcraft Resource ID: ${config.altcraftResourceId}
+                   |""".stripMargin)
+
+    val spark = SparkSession.builder()
+      .appName(config.appName)
+      .config("spark.sql.streaming.checkpointLocation", config.checkpointLocation)
+      .getOrCreate()
+
+    spark.sparkContext.setLogLevel("WARN")
+
+    runStreamingJob(spark, config)
+  }
+
+  def runStreamingJob(spark: SparkSession, config: KafkatoAltcraftConfig): Unit = {
+    import spark.implicits._
+
+    logger.info(s"Connecting to Kafka: ${config.bootstrapServers}")
+
+    val kafkaStream = spark.readStream
+      .format("kafka")
+      .option("kafka.bootstrap.servers", config.bootstrapServers)
+      .option("subscribe", config.topics)
+      .option("startingOffsets", "latest")
+      .option("failOnDataLoss", "false")
+      .load()
+
+    val kafkaEventSchema = StructType(Seq(
+      StructField("event_name", StringType),
+      StructField("event_params", StringType),
+      StructField("event_timestamp", StringType),
+      StructField("page_location", StringType)
+    ))
+
+    val processedStream = kafkaStream
+      .select(
+        from_json(col("value").cast(StringType), kafkaEventSchema).as("event")
+      )
+      .select(
+        col("event.event_name").as("event_name"),
+        col("event.event_params").as("event_params")
+      )
+      .filter(col("event_name") === "add_passenger_info")
+      .select(
+        from_json(col("event_params"), Schemas.addPassengerInfoSchema).as("params")
+      )
+      .select(
+        col("params.email").as("email"),
+        col("params.phone").as("phone"),
+        col("params.subscription_agreement").as("subscription_agreed"),
+        expr("params.travellers[0].first_name").as("first_name"),
+        expr("params.travellers[0].last_name").as("last_name"),
+        expr("params.travellers[0].middle_name").as("middle_name")
+      )
+      .filter(col("subscription_agreed") === "true")  // Только с согласием
+      .filter(col("email").isNotNull)
+      .withColumn("_fname",
+        when(col("last_name").isNotNull && col("first_name").isNotNull,
+          concat_ws(" ", col("last_name"), col("first_name"), col("middle_name")))
+          .otherwise(col("email")))
+      .withColumn("processing_timestamp", current_timestamp())
+      .select(
+        col("email"),
+        col("phone"),
+        col("_fname"),
+        col("subscription_agreed"),
+        col("processing_timestamp")
+      )
+
+    val query = processedStream
+      .writeStream
+      .foreachBatch { (batchDF: DataFrame, batchId: Long) =>
+        if (!batchDF.isEmpty) {
+          val recordCount = batchDF.count()
+          logger.info(s"Batch $batchId: Processing $recordCount records")
+
+          try {
+            val payload = prepareAltcraftPayload(batchDF, config)
+            val result = sendToAltcraft(payload, config, batchId)
+            logger.info(s"Batch $batchId: $result")
+
+            if (config.backupPath.nonEmpty) {
+              batchDF.write
+                .mode("append")
+                .parquet(config.backupPath)
+            }
+
+          } catch {
+            case e: Exception =>
+              logger.error(s"Batch $batchId failed: ${e.getMessage}", e)
+          }
+        }
+      }
+      .outputMode(OutputMode.Append())
+      .trigger(Trigger.ProcessingTime("30 seconds"))
+      .start()
+
+    val debugQuery = processedStream
+      .writeStream
+      .format("console")
+      .option("truncate", "false")
+      .outputMode(OutputMode.Append())
+      .trigger(Trigger.ProcessingTime("30 seconds"))
+      .start()
+
+    logger.info("Streaming job started. Waiting for termination...")
+
+    spark.streams.awaitAnyTermination()
+  }
+
+  private def prepareAltcraftPayload(df: DataFrame, config: KafkatoAltcraftConfig): String = {
+    val dataList = df.collect().map { row =>
+      val email = row.getAs[String]("email")
+      val phone = Option(row.getAs[String]("phone")).getOrElse("")
+      val fname = Option(row.getAs[String]("_fname")).getOrElse("")
+      val agreed = row.getAs[String]("subscription_agreed") == "true"
+
+      var profile = Json.obj(
+        "email" -> email,
+        "phones" -> Json.arr(phone),
+        "_fname" -> fname,
+        "X_ALLOW_EMAIL" -> (if (agreed) "Y" else "N"),
+        "X_ALLOW_SMS" -> (if (agreed) "Y" else "N")
+      )
+
+      if (config.altcraftResourceId > 0) {
+        profile = profile + ("subscriptions" -> Json.arr(
+          Json.obj(
+            "channel" -> "email",
+            "email" -> email,
+            "resource_id" -> config.altcraftResourceId
+          )
+        ))
+      }
+
+      profile
+    }.toSeq
+
+    Json.obj(
+      "db_id" -> config.altcraftDbId,
+      "matching" -> "email",
+      "data" -> Json.toJson(dataList)
+    ).toString()
+  }
+
+  private def sendToAltcraft(payload: String, config: KafkatoAltcraftConfig, batchId: Long): String = {
+    try {
+      logger.debug(s"Batch $batchId: Sending to Altcraft API")
+
+      val response: HttpResponse[String] = Http(ALTCRRAFT_API_URL)
+        .header("Content-Type", "application/json")
+        .header("Authorization", s"Bearer ${config.altcraftToken}")
+        .postData(payload)
+        .timeout(connTimeoutMs = 30000, readTimeoutMs = 120000)
+        .asString
+
+      if (response.isSuccess) {
+        s"Success! HTTP ${response.code}"
+      } else {
+        logger.error(s"Batch $batchId: Altcraft API error ${response.code}: ${response.body}")
+        s"Failed! HTTP ${response.code}: ${response.body.take(200)}"
+      }
+
+    } catch {
+      case e: Exception =>
+        val errorMsg = s"HTTP request failed: ${e.getMessage}"
+        logger.error(s"Batch $batchId: $errorMsg", e)
+        errorMsg
+    }
+  }
+}
