@@ -1,0 +1,77 @@
+package ru.aeroflot.aflt.kafka_to_altcraft
+
+import scopt.OParser
+
+case class KafkatoAltcraftConfig(
+                                  appName: String = "kafka-to-altcraft",
+                                  bootstrapServers: String = "",
+                                  topics: String = "",
+                                  checkpointLocation: String = "",
+                                  backupPath: String = "",
+                                  altcraftToken: String = "",
+                                  altcraftDbId: Int = ,       
+                                  altcraftResourceId: Int =      
+                                )
+
+object KafkatoAltcraftConfig {
+  private val builder = OParser.builder[KafkatoAltcraftConfig]
+
+  val parser = {
+    import builder._
+    OParser.sequence(
+      programName("kafka-to-altcraft"),
+      head("kafka-to-altcraft", "1.0"),
+
+      opt[String]("app.name")
+        .optional()
+        .action((x, c) => c.copy(appName = x))
+        .text("Spark application name"),
+
+      opt[String]("bootstrap.servers")
+        .required()
+        .action((x, c) => c.copy(bootstrapServers = x))
+        .text("Kafka bootstrap servers (required)"),
+
+      opt[String]("topics")
+        .optional()
+        .action((x, c) => c.copy(topics = x))
+        .text("Kafka topics (default: WEB.REALTIME)"),
+
+      opt[String]("checkpoint.location")
+        .required()
+        .action((x, c) => c.copy(checkpointLocation = x))
+        .text("Spark checkpoint location (required)"),
+
+      opt[String]("backup.path")
+        .optional()
+        .action((x, c) => c.copy(backupPath = x))
+        .text("HDFS backup path (optional)"),
+
+      opt[String]("altcraft.token")
+        .required()
+        .action((x, c) => c.copy(altcraftToken = x))
+        .text("Altcraft API token (required)"),
+
+      opt[Int]("altcraft.db.id")
+        .optional()
+        .action((x, c) => c.copy(altcraftDbId = x))
+        .text("Altcraft database ID (default: 64)"),
+
+      opt[Int]("altcraft.resource.id")
+        .optional()
+        .action((x, c) => c.copy(altcraftResourceId = x))
+        .text("Altcraft resource ID for subscription (default: 13)"),
+
+      help("help").text("Print this usage text")
+    )
+  }
+
+  def parseConfig(args: Array[String]): KafkatoAltcraftConfig = {
+    OParser.parse(parser, args, KafkatoAltcraftConfig()) match {
+      case Some(config) => config
+      case None =>
+        println("Failed to parse arguments!")
+        sys.exit(1)
+    }
+  }
+}
