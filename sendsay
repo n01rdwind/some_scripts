@@ -1,0 +1,54 @@
+import requests
+import pandas as pd
+
+login_sendSay = "..."
+pers_login_senSay = "..."
+p = "..."
+headers_v = {"Content-Type": "application/json"}
+auth_url = "https://api.sendsay.ru/general/api/v100/json/.../"
+auth_data = {"action": "login",
+             "login": f"{login_sendSay}",
+             "sublogin": f"{pers_login_senSay}",
+             "passwd": f"{p}" 
+            }
+
+response = requests.post(auth_url, headers=headers_v, json=auth_data).json()
+session_key = response["session"]
+%%time
+
+date_start = "2025-10-16 00:00:00"
+date_stop = "2025-10-30 00:00:00"
+
+stop_list = []
+csv_path = r"stop_list.csv"
+
+blacklist_data = {
+	"action": "stat.uni",
+	"select": ["stoplist.email", "stoplist.dt"],
+    "filter": [{
+		"a": "stoplist.dt",
+		"op": ">=",
+		"v": f"{date_start}"
+	}, {
+		"a": "stoplist.dt",
+		"op": "<",
+		"v": f"{date_stop}"
+	}
+	],
+	"order": ["stoplist.dt"],
+    "session": session_key
+    }
+
+response = requests.post(
+    "https://api.sendsay.ru/general/api/v100/json/.../",
+    json=blacklist_data
+    ).json()
+
+if "errors" in response:
+    print("Ошибка:", response["errors"])
+
+batch = response.get("list", [])
+stop_list.extend(batch)
+
+df = pd.DataFrame(stop_list, columns=['email', 'dt'])
+df.to_csv(csv_path, sep=',', encoding='utf-8', index=False)
