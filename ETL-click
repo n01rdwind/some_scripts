@@ -1,0 +1,128 @@
+import clickhouse_connect
+import pandas as pd
+from datetime import datetime, timedelta
+import logging
+from typing import Optional, List, Dict
+import numpy as np
+
+# Настройка логирования
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+class ClickHouseETL:
+    
+    def __init__(self, host: str = 'localhost', port: int = 8123, 
+                 username: str = 'default', password: str = ''):
+
+        self.client = clickhouse_connect.get_client(
+            host=host,
+            port=port,
+            username=username,
+            password=password
+        )
+        logger.info(f"Connected to ClickHouse at {host}:{port}")
+    
+    def create_table_if_not_exists(self, table_name: str, 
+                                  partition_col: str = 'event_date'):
+
+        create_table_sql = f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            event_date Date,
+            event_time DateTime,
+            user_id UInt64,
+            event_type String,
+            product_id UInt64,
+            price Float64,
+            quantity UInt32,
+            total_amount Float64,
+            category_id UInt64,
+            region String
+        ) ENGINE = MergeTree()
+        PARTITION BY toYYYYMM({partition_col})
+        ORDER BY (event_date, event_time, user_id)
+        SETTINGS index_granularity = 8192
+        """
+        
+        try:
+            self.client.command(create_table_sql)
+            logger.info(f"Table {table_name} created or already exists")
+        except Exception as e:
+            logger.error(f"Error creating table: {e}")
+            raise
+    
+    def generate_sample_data(self, num_rows: int = 100000) -> pd.DataFrame:
+      
+        logger.info(f"Generating {num_rows} sample rows...")
+        
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=30)
+        dates = pd.date_range(start=start_date, end=end_date, periods=num_rows)
+        
+        data = {
+            'event_date': [d.date() for d in dates],
+            'event_time': dates,
+            'user_id': np.random.randint(1000, 1000000, num_rows),
+            'event_type': np.random.choice(['view', 'click', 'add_to_cart', 'purchase'], num_rows),
+            'product_id': np.random.randint(1, 50000, num_rows),
+            'price': np.random.uniform(100, 50000, num_rows).round(2),
+            'quantity': np.random.randint(1, 10, num_rows),
+            'category_id': np.random.randint(1, 1000, num_rows),
+            'region': np.random.choice(['Moscow', 'SPb', 'Region1', 'Region2', 'Region3'], num_rows)
+        }
+        
+        df = pd.DataFrame(data)
+        df['total_amount'] = (df['price'] * df['quantity']).round(2)
+        
+        logger.info(f"Generated {len(df)} rows, memory usage: {df.memory_usage().sum() / 1024**2:.2f} MB")
+        return df
+    
+    def bulk_insert(self, df: pd.DataFrame, table_name: str, 
+                   batch_size: int = 50000):
+
+        total_rows = len(df)
+        for start in range(0, total_rows, batch_size):
+            end = min(start + batch_size, total_rows)
+            batch = df.iloc[start:end]
+            
+            try:
+                self.client.insert_df(table_name, batch)
+                logger.info(f"Inserted rows {start} to {end} ({end-start} rows)")
+            except Exception as e:
+                logger.error(f"Error inserting batch {start}-{end}: {e}")
+                # Сохраняем проблемный батч для анализа
+                batch.to_csv(f'error_batch_{start}_{end}.csv', index=False)
+                raise
+    
+    def optimize_table(self, table_name: str):
+
+        try:
+            self.client.command(f"OPTIMIZE TABLE {table_name} FINAL")
+            logger.info(f"Table {table_name} optimized")
+        except Exception as e:
+            logger.error(f"Error optimizing table: {e}")
+
+def main():
+
+    etl = ClickHouseETL(
+        host='localhost',  # В продакшене - из конфига
+        port=8123,
+        username='default'
+    )
+    
+    table_name = 'wb_user_events'
+    etl.create_table_if_not_exists(table_name)
+    
+    df = etl.generate_sample_data(num_rows=100000)  # В реале: чтение из источника
+    
+    etl.bulk_insert(df, table_name, batch_size=25000)
+    
+    etl.optimize_table(table_name)
+    
+    result = etl.client.query(f"SELECT COUNT(*) FROM {table_name}")
+    logger.info(f"Total rows in {table_name}: {result.result_rows[0][0]}")
+
+if __name__ == "__main__":
+    main()
