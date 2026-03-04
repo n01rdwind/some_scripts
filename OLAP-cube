@@ -1,0 +1,176 @@
+import clickhouse_connect
+import pandas as pd
+from datetime import datetime, timedelta
+import logging
+from typing import Dict, List, Any
+import json
+
+logger = logging.getLogger(__name__)
+
+class ClickHouseAnalytics:
+    
+    def __init__(self, host: str = 'localhost', port: int = 8123,
+                 database: str = 'default'):
+        self.client = clickhouse_connect.get_client(
+            host=host,
+            port=port,
+            database=database
+        )
+    
+    def get_daily_metrics(self, start_date: str, end_date: str) -> pd.DataFrame:
+        query = f"""
+        SELECT 
+            event_date,
+            COUNT(DISTINCT user_id) as daily_users,
+            COUNTIf(event_type = 'view') as views,
+            COUNTIf(event_type = 'add_to_cart') as add_to_cart,
+            COUNTIf(event_type = 'purchase') as purchases,
+            SUMIf(total_amount, event_type = 'purchase') as revenue,
+            COUNTIf(event_type = 'purchase') / NULLIF(COUNTIf(event_type = 'view'), 0) as view_to_purchase_rate,
+            COUNTIf(event_type = 'add_to_cart') / NULLIF(COUNTIf(event_type = 'view'), 0) as view_to_cart_rate,
+            COUNTIf(event_type = 'purchase') / NULLIF(COUNTIf(event_type = 'add_to_cart'), 0) as cart_to_purchase_rate,
+            AVGIf(total_amount, event_type = 'purchase') as avg_check,
+            AVGIf(quantity, event_type = 'purchase') as avg_items_per_order
+        FROM wb_user_events
+        WHERE event_date BETWEEN '{start_date}' AND '{end_date}'
+        GROUP BY event_date
+        ORDER BY event_date
+        """
+        
+        result = self.client.query_df(query)
+        logger.info(f"Retrieved {len(result)} days of metrics")
+        return result
+    
+    def get_top_products(self, date: str, limit: int = 100) -> pd.DataFrame:
+        query = f"""
+        WITH product_stats AS (
+            SELECT 
+                product_id,
+                category_id,
+                COUNT(*) as views,
+                COUNTIf(event_type = 'purchase') as purchases,
+                SUMIf(quantity, event_type = 'purchase') as units_sold,
+                SUMIf(total_amount, event_type = 'purchase') as revenue,
+                -- Ранжирование продуктов
+                ROW_NUMBER() OVER (PARTITION BY category_id ORDER BY COUNT(*) DESC) as rank_in_category,
+                -- Доля от общей выручки
+                SUMIf(total_amount, event_type = 'purchase') / 
+                    NULLIF(SUM(SUMIf(total_amount, event_type = 'purchase')) OVER (), 0) as revenue_share
+            FROM wb_user_events
+            WHERE event_date = '{date}'
+            GROUP BY product_id, category_id
+        )
+        SELECT *
+        FROM product_stats
+        WHERE rank_in_category <= 10  
+        ORDER BY revenue DESC
+        LIMIT {limit}
+        """
+        
+        return self.client.query_df(query)
+    
+    def get_user_segments(self, date: str) -> pd.DataFrame:
+      
+        query = f"""
+        WITH user_metrics AS (
+            SELECT 
+                user_id,
+                COUNTIf(event_type = 'view') as views,
+                COUNTIf(event_type = 'purchase') as purchases,
+                SUMIf(total_amount, event_type = 'purchase') as total_spent,
+                MAX(event_time) as last_purchase,
+                COUNT(DISTINCT product_id) as unique_products_viewed
+            FROM wb_user_events
+            WHERE event_date >= '{date}' - INTERVAL 30 DAY
+            GROUP BY user_id
+        )
+        SELECT 
+            user_id,
+            views,
+            purchases,
+            total_spent,
+            -- RFM сегменты
+            CASE 
+                WHEN purchases = 0 THEN 'never_bought'
+                WHEN purchases = 1 AND total_spent < 1000 THEN 'new_low_value'
+                WHEN purchases = 1 AND total_spent >= 1000 THEN 'new_high_value'
+                WHEN purchases BETWEEN 2 AND 5 AND total_spent < 5000 THEN 'regular_low_value'
+                WHEN purchases BETWEEN 2 AND 5 AND total_spent >= 5000 THEN 'regular_high_value'
+                WHEN purchases > 5 AND total_spent >= 10000 THEN 'vip'
+                ELSE 'other'
+            END as customer_segment,
+            
+            -- Индекс активности
+            CASE 
+                WHEN views > 100 THEN 'super_active'
+                WHEN views > 50 THEN 'active'
+                WHEN views > 10 THEN 'moderate'
+                ELSE 'low_activity'
+            END as activity_level
+        FROM user_metrics
+        """
+        
+        return self.client.query_df(query)
+    
+    def get_funnel_analysis(self, start_date: str, end_date: str) -> Dict:
+  
+        query = f"""
+        WITH funnel AS (
+            SELECT 
+                user_id,
+                MINIf(event_time, event_type = 'view') as first_view,
+                MINIf(event_time, event_type = 'add_to_cart') as first_cart,
+                MINIf(event_time, event_type = 'purchase') as first_purchase
+            FROM wb_user_events
+            WHERE event_date BETWEEN '{start_date}' AND '{end_date}'
+            GROUP BY user_id
+            HAVING first_view IS NOT NULL
+        )
+        SELECT 
+            COUNT(*) as total_users_started,
+            COUNTIf(first_cart IS NOT NULL) as reached_cart,
+            COUNTIf(first_purchase IS NOT NULL) as reached_purchase,
+            COUNTIf(first_cart IS NOT NULL) / COUNT(*) as view_to_cart_conv,
+            COUNTIf(first_purchase IS NOT NULL) / NULLIF(COUNTIf(first_cart IS NOT NULL), 0) as cart_to_purchase_conv,
+            COUNTIf(first_purchase IS NOT NULL) / COUNT(*) as total_conv,
+            AVG(dateDiff('minute', first_view, first_cart)) as avg_minutes_view_to_cart,
+            AVG(dateDiff('minute', first_cart, first_purchase)) as avg_minutes_cart_to_purchase
+        FROM funnel
+        """
+        
+        result = self.client.query_df(query)
+        return result.to_dict(orient='records')[0]
+
+def main():
+
+    analytics = ClickHouseAnalytics()
+
+    end = datetime.now().date()
+    start = end - timedelta(days=7)
+    
+    print("="*50)
+    print("Ежедневные метрики:")
+    daily = analytics.get_daily_metrics(str(start), str(end))
+    print(daily.head())
+    
+    print("\n" + "="*50)
+    print("Топ продуктов:")
+    top = analytics.get_top_products(str(end))
+    print(top.head())
+    
+    print("\n" + "="*50)
+    print("Сегменты пользователей:")
+    segments = analytics.get_user_segments(str(end))
+    print(segments['customer_segment'].value_counts())
+    
+    print("\n" + "="*50)
+    print("Анализ воронки:")
+    funnel = analytics.get_funnel_analysis(str(start), str(end))
+    for k, v in funnel.items():
+        if 'conv' in k:
+            print(f"{k}: {v:.2%}")
+        else:
+            print(f"{k}: {v}")
+
+if __name__ == "__main__":
+    main()
